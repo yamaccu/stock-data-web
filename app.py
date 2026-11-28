@@ -23,7 +23,8 @@ QUICK_SYMBOLS = (
     ("ビットコイン", "BTC-USD"),
 )
 RSI_PERIOD = 14
-ADX_PERIOD = 14
+DI_PERIOD = 14
+ADX_PERIOD = 9
 UP_COLOR = "#d9534f"
 DOWN_COLOR = "#2476ad"
 
@@ -51,9 +52,13 @@ def fetch_ticker_name(symbol: str) -> str:
 
 
 def calculate_directional_indicators(
-    data: pd.DataFrame, period: int = ADX_PERIOD
+    data: pd.DataFrame, period: int = DI_PERIOD
 ) -> pd.DataFrame:
-    """marketdataと同じWilder方式でADX、+DI、-DIを計算する。"""
+    """楽天証券iSPEEDの初期設定（DI14、ADX9）で方向性指数を計算する。
+
+    DI = 100 * 直近14本の±DM合計 / 直近14本のTR合計
+    ADX = 直近9本のDXの単純平均
+    """
     high = data["High"]
     low = data["Low"]
     close = data["Close"]
@@ -76,38 +81,38 @@ def calculate_directional_indicators(
         axis=1,
     ).max(axis=1)
 
-    def wilder_average(values: pd.Series, start: int) -> pd.Series:
-        """初回は単純平均、以降はWilder平滑化。"""
-        average = pd.Series(float("nan"), index=values.index)
-        first = start + period - 1
-        if len(values) <= first:
-            return average
+    # 前足が必要なため、最初の行を14本の計算対象に含めない
+    if not data.empty:
+        plus_dm.iloc[0] = float("nan")
+        minus_dm.iloc[0] = float("nan")
+        true_range.iloc[0] = float("nan")
 
-        average.iloc[first] = values.iloc[start:first + 1].mean()
-        for i in range(first + 1, len(values)):
-            average.iloc[i] = (
-                average.iloc[i - 1] * (period - 1) + values.iloc[i]
-            ) / period
-        return average
+    tr_sum = true_range.rolling(window=period, min_periods=period).sum()
+    plus_dm_sum = plus_dm.rolling(window=period, min_periods=period).sum()
+    minus_dm_sum = minus_dm.rolling(window=period, min_periods=period).sum()
 
-    smoothed_tr = wilder_average(true_range, start=1)
-    plus_di = 100 * wilder_average(plus_dm, start=1) / smoothed_tr
-    minus_di = 100 * wilder_average(minus_dm, start=1) / smoothed_tr
+    # 楽天証券方式: Wilder平滑化ではなく、直近期間の合計からDIを算出
+    valid_tr = tr_sum.replace(0.0, float("nan"))
+    plus_di = 100 * plus_dm_sum / valid_tr
+    minus_di = 100 * minus_dm_sum / valid_tr
 
-    di_sum = (plus_di + minus_di).replace(0, float("nan"))
-    dx = (100 * (plus_di - minus_di).abs() / di_sum).fillna(0.0)
+    di_sum = (plus_di + minus_di).replace(0.0, float("nan"))
+    dx = 100 * (plus_di - minus_di).abs() / di_sum
+    # 値動きはあっても方向性がない場合はDX=0
+    dx = dx.mask((plus_di == 0) & (minus_di == 0), 0.0)
+    adx = dx.rolling(window=ADX_PERIOD, min_periods=ADX_PERIOD).mean()
+
     return pd.DataFrame(
         {
-            f"ADX{period}": wilder_average(dx, start=period),
+            f"ADX{ADX_PERIOD}": adx,
             f"+DI{period}": plus_di,
             f"-DI{period}": minus_di,
         },
         index=data.index,
     )
 
-
 def add_technical_indicators(data: pd.DataFrame) -> pd.DataFrame:
-    """移動平均と、marketdataと同方式のRSI/ADX/DIを計算する。"""
+    """移動平均と、marketdataと同方式のRSI14・DI14・ADX9を計算する。"""
     result = data.copy()
     close = result["Close"]
 
@@ -270,7 +275,7 @@ def build_chart(
         )
 
     di_colors = {
-        "ADX14": "#7351ae",
+        "ADX9": "#7351ae",
         "+DI14": "#13866b",
         "-DI14": "#d14a57",
     }
@@ -395,7 +400,7 @@ if submitted or quick_selected:
 
         if chart_data["MA75"].isna().all():
             st.info("過去データが75営業日未満のため、75日移動平均線は表示されません。")
-        if chart_data["ADX14"].isna().all():
+        if chart_data["ADX9"].isna().all():
             st.info("過去データが少ないため、ADXはまだ計算できません。")
     except Exception as exc:
         st.error(f"チャート表示に失敗しました。\n\n{exc}")
